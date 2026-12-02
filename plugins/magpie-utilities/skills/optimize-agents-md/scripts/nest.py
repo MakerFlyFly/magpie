@@ -50,11 +50,15 @@ import json
 import os
 import re
 import sys
+from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)")
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+INDENTED_BACKTICKS = re.compile(r"[ \t]+(`{3,})[ \t\r\n]*")
+LIST_ITEM = re.compile(r" {0,3}([-+*]|[0-9]{1,9}[.)])( +|$)")
+THEMATIC_BREAK = re.compile(r" {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$")
 HEADING = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 INLINE_CODE = re.compile(r"`([^`\s]+)`")
 LINK = re.compile(r"(\]\()([^)\s]+)(\))")
@@ -79,18 +83,101 @@ class Section:
         return lines[self.start : self.end]
 
 
+def _list_content_column(text: str, column: int, *, interrupts_paragraph: bool) -> int | None:
+    item = LIST_ITEM.match(text, column)
+    if not item or THEMATIC_BREAK.fullmatch(text, column):
+        return None
+    marker, spaces = item.groups()
+    empty = item.end() == len(text)
+    if interrupts_paragraph and (empty or (marker[0].isdigit() and int(marker[:-1]) != 1)):
+        return None
+    # One to four spaces count as padding. For an empty item or a wider gap,
+    # only the first space belongs to the marker.
+    padding = len(spaces) if not empty and len(spaces) <= 4 else 1
+    return item.start(2) + padding
+
+
+def _outside_indented_code_spans(block: list[tuple[int, str]]) -> Iterator[tuple[int, str]]:
+    """Skip multiline code spans bounded by indented lines of matching backticks.
+
+    Pair the delimiters within this paragraph so text after an unmatched run
+    stays eligible for link rewriting.
+    """
+    following: dict[str, int] = {}
+    closes: dict[int, int] = {}
+    for offset in reversed(range(len(block))):
+        if match := INDENTED_BACKTICKS.fullmatch(block[offset][1]):
+            run = match.group(1)
+            if run in following:
+                closes[offset] = following[run]
+            following[run] = offset
+    end = -1
+    for offset, entry in enumerate(block):
+        if offset > end:
+            if offset in closes:
+                end = closes[offset]
+            else:
+                yield entry
+
+
 def outside_fences(lines: list[str]) -> Iterator[tuple[int, str]]:
-    """Yield the index and text of each line outside Markdown code fences."""
+    """Yield the original prose lines, measuring code indentation inside each list item."""
+    list_columns = [0]
+    block: list[tuple[int, str]] = []
     fence: str | None = None
+    paragraph = False
+    empty_item = False
     for index, line in enumerate(lines):
-        match = FENCE.match(line)
+        text = line.rstrip("\r\n").expandtabs(4)
+        content = text.lstrip(" ")
+        if not content:
+            if empty_item:
+                list_columns.pop()
+                empty_item = False
+            paragraph = False
+            continue
+        empty_item = False
+        indent = len(text) - len(content)
+        previous_columns = list_columns
+        dedented = indent < list_columns[-1]
+        if dedented:
+            # A list fence ends with its item even when it has no closing marker.
+            list_columns = list_columns[: bisect_right(list_columns, indent)]
+            fence = None
+        column = list_columns[-1]
         if fence is not None:
-            if match and match.group(1).startswith(fence) and not match.group(2).strip():
+            match = FENCE.match(text, column)
+            if match and match.group(1).startswith(fence) and not match.group(2).strip(" "):
                 fence = None
-        elif match and (match.group(1).startswith("~") or "`" not in match.group(2)):
+            continue
+
+        while (
+            next_column := _list_content_column(text, column, interrupts_paragraph=paragraph and not dedented)
+        ) is not None:
+            column = next_column
+            list_columns.append(column)
+            paragraph = False
+            empty_item = not text[column:].strip(" ")
+        if not paragraph and text.startswith("    ", column):
+            continue  # indented code, including a literal fence marker
+        match = FENCE.match(text, column)
+        if match and (match.group(1).startswith("~") or "`" not in match.group(2)):
             fence = match.group(1)
+            paragraph = False
+            continue
+        body = text[column:].lstrip(" ")
+        prose = bool(body) and not (
+            HEADING.match(body) or THEMATIC_BREAK.fullmatch(body) or body.startswith(">")
+        )
+        if paragraph and prose:
+            # A continuation of a list paragraph can omit its indentation.
+            list_columns = previous_columns
         else:
-            yield index, line
+            yield from _outside_indented_code_spans(block)
+            block.clear()
+        paragraph = prose
+        block.append((index, line))
+    yield from _outside_indented_code_spans(block)
 
 
 def sections(lines: list[str]) -> list[Section]:
