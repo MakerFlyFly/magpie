@@ -22,6 +22,7 @@ import os
 import sys
 import tempfile
 import unittest
+from itertools import product
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -286,6 +287,40 @@ class NestTest(unittest.TestCase):
                 nest.apply(agents, "Build", "tools", pointer=False, dry_run=False)
                 moved = (root / "tools/AGENTS.md").read_text(encoding="utf-8")
                 self.assertIn("[guide](../docs/x.md)", moved.replace(os.sep, "/"))
+
+    def test_marker_indentation_keeps_links_in_paragraph_continuations(self) -> None:
+        root = Path(__file__).parent
+        paragraphs = (("Paragraph", 0), ("- Paragraph", 2), ("1. Paragraph", 3))
+        for (paragraph, column), indent, marker in product(
+            paragraphs, (3, 4, 5), ("#### literal", "> literal", "* * *", "plain text")
+        ):
+            with self.subTest(paragraph=paragraph, indent=indent, marker=marker):
+                pad = " " * (column + indent)
+                body = f"{paragraph}\n{pad}{marker}\n{pad}[guide](guide.md)\n"
+                moved = nest.rewrite_links(body, root, root / "sub", root / "AGENTS.md", set())
+                self.assertEqual(moved.replace(os.sep, "/"), body.replace("(guide.md)", "(../guide.md)"))
+
+    def test_indented_code_after_a_list_heading_keeps_links_literal(self) -> None:
+        root = Path(__file__).parent
+        items = (("- Title", 2), ("1. Title", 3), ("- Outer\n  - Title", 4))
+        for (item, column), indent, marker in product(
+            items, (0, 2), ("=", "===", "-", "--", "---", "####", "####   ", "#### Detail")
+        ):
+            with self.subTest(item=item, indent=indent, marker=marker):
+                heading_pad = " " * (column + indent)
+                code_pad = " " * (column + 4)
+                body = f"{item}\n{heading_pad}{marker}\n{code_pad}```text\n{code_pad}[guide](guide.md)\n{code_pad}```\n"
+                self.assertEqual(
+                    nest.rewrite_links(body, root, root / "sub", root / "AGENTS.md", set()), body
+                )
+
+    def test_setext_underline_requires_a_paragraph_in_the_same_container(self) -> None:
+        root = Path(__file__).parent
+        for paragraph in ("- Title\n===", "Title\n    ===", "===", "Paragraph\n    ####"):
+            with self.subTest(paragraph=paragraph):
+                body = f"{paragraph}\n    [guide](guide.md)\n"
+                moved = nest.rewrite_links(body, root, root / "sub", root / "AGENTS.md", set())
+                self.assertEqual(moved.replace(os.sep, "/"), body.replace("(guide.md)", "(../guide.md)"))
 
     def test_pointer_preview_and_apply_with_an_unclosed_fence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

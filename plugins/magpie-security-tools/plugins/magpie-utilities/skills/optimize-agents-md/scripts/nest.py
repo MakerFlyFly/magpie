@@ -59,6 +59,8 @@ FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 INDENTED_BACKTICKS = re.compile(r"[ \t]+(`{3,})[ \t\r\n]*")
 LIST_ITEM = re.compile(r" {0,3}([-+*]|[0-9]{1,9}[.)])( +|$)")
 THEMATIC_BREAK = re.compile(r" {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$")
+ATX_OR_BLOCK_QUOTE = re.compile(r" {0,3}(?:#{1,6}(?= |$)|>)")
+SETEXT_UNDERLINE = re.compile(r" {0,3}(?:=+|-+) *")
 HEADING = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 INLINE_CODE = re.compile(r"`([^`\s]+)`")
 LINK = re.compile(r"(\]\()([^)\s]+)(\))")
@@ -165,9 +167,13 @@ def outside_fences(lines: list[str]) -> Iterator[tuple[int, str]]:
             fence = match.group(1)
             paragraph = False
             continue
-        body = text[column:].lstrip(" ")
-        prose = bool(body) and not (
-            HEADING.match(body) or THEMATIC_BREAK.fullmatch(body) or body.startswith(">")
+        # A Setext underline belongs to the preceding paragraph in the same
+        # container. Measure all block markers from that container's content column.
+        prose = not (
+            empty_item
+            or ATX_OR_BLOCK_QUOTE.match(text, column)
+            or THEMATIC_BREAK.fullmatch(text, column)
+            or (paragraph and not dedented and SETEXT_UNDERLINE.fullmatch(text, column))
         )
         if paragraph and prose:
             # A continuation of a list paragraph can omit its indentation.
@@ -395,7 +401,14 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("suggest", help="list subtree-only sections (read-only)")
     s.add_argument("file", type=Path)
     s.add_argument("--min-refs", type=int, default=2, help="path references a section needs (default 2)")
-    a = sub.add_parser("apply", help="move one section into <dir>/AGENTS.md")
+    a = sub.add_parser(
+        "apply",
+        help="move one section into <dir>/AGENTS.md",
+        description=(
+            "Move a named level 2 to 6 heading with its first # in column one and the section below it. "
+            "The move tracks fenced and indented code in top-level text and list items."
+        ),
+    )
     a.add_argument("file", type=Path)
     a.add_argument("--section", required=True, help="the heading text, without the #s")
     a.add_argument("--dir", required=True, help="the subdirectory, relative to the file")
