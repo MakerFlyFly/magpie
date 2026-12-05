@@ -314,6 +314,35 @@ class NestTest(unittest.TestCase):
                     nest.rewrite_links(body, root, root / "sub", root / "AGENTS.md", set()), body
                 )
 
+    def test_indented_link_after_a_block_quote(self) -> None:
+        root = Path(__file__).parent
+        cases = (
+            ("> quote", "    ", True),
+            ("> quote", "\t", True),
+            ("> quote\n    continued", "    ", True),
+            ("> > quote", "    ", True),
+            ("- > quote", "      ", True),
+            ("> 1. item", "    ", True),
+            ("> ```\n> sample\n> ```\n> New paragraph", "    ", True),
+            ("> quote\n", "    ", False),
+            ("> quote\n>", "    ", False),
+            ("> # Heading", "    ", False),
+            ("> * * *", "    ", False),
+            ("> title\n> ===", "    ", False),
+            (">     code", "    ", False),
+            ("> ```\n> sample\n> ```", "    ", False),
+            ("> ```\n> sample", "    ", False),
+        )
+        for quote, indent, continues in cases:
+            with self.subTest(quote=quote, indent=indent):
+                links = "[x](a.md) [root](#reference) [local](#detail)"
+                body = f"{quote}\n{indent}{links}\n\n[y](a.md)\n"
+                moved = nest.rewrite_links(body, root, root / "sub", root / "AGENTS.md", {"detail"})
+                expected = (
+                    "[x](../a.md) [root](../AGENTS.md#reference) [local](#detail)" if continues else links
+                )
+                self.assertEqual(moved.replace(os.sep, "/"), f"{quote}\n{indent}{expected}\n\n[y](../a.md)\n")
+
     def test_setext_underline_requires_a_paragraph_in_the_same_container(self) -> None:
         root = Path(__file__).parent
         for paragraph in ("- Title\n===", "Title\n    ===", "===", "Paragraph\n    ####"):

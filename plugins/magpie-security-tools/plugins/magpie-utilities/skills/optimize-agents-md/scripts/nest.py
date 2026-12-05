@@ -52,14 +52,14 @@ import re
 import sys
 from bisect import bisect_right
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 INDENTED_BACKTICKS = re.compile(r"[ \t]+(`{3,})[ \t\r\n]*")
 LIST_ITEM = re.compile(r" {0,3}([-+*]|[0-9]{1,9}[.)])( +|$)")
 THEMATIC_BREAK = re.compile(r" {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$")
-ATX_OR_BLOCK_QUOTE = re.compile(r" {0,3}(?:#{1,6}(?= |$)|>)")
+ATX_OR_BLOCK_QUOTE = re.compile(r" {0,3}(?:#{1,6}(?= |$)|(>) ?)")
 SETEXT_UNDERLINE = re.compile(r" {0,3}(?:=+|-+) *")
 HEADING = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 INLINE_CODE = re.compile(r"`([^`\s]+)`")
@@ -122,66 +122,101 @@ def _outside_indented_code_spans(block: list[tuple[int, str]]) -> Iterator[tuple
                 yield entry
 
 
-def outside_fences(lines: list[str]) -> Iterator[tuple[int, str]]:
-    """Yield the original prose lines, measuring code indentation inside each list item."""
-    list_columns = [0]
-    block: list[tuple[int, str]] = []
+@dataclass
+class _QuoteLevel:
+    list_columns: list[int] = field(default_factory=lambda: [0])
     fence: str | None = None
+    empty_item: bool = False
+
+
+def outside_fences(lines: list[str]) -> Iterator[tuple[int, str]]:
+    """Yield editable source lines, retaining paragraph state across omitted container markers."""
+    levels = [_QuoteLevel()]
+    block: list[tuple[int, str]] = []
     paragraph = False
-    empty_item = False
     for index, line in enumerate(lines):
         text = line.rstrip("\r\n").expandtabs(4)
-        content = text.lstrip(" ")
-        if not content:
-            if empty_item:
-                list_columns.pop()
-                empty_item = False
-            paragraph = False
-            continue
-        empty_item = False
-        indent = len(text) - len(content)
-        previous_columns = list_columns
-        dedented = indent < list_columns[-1]
-        if dedented:
-            # A list fence ends with its item even when it has no closing marker.
-            list_columns = list_columns[: bisect_right(list_columns, indent)]
-            fence = None
-        column = list_columns[-1]
-        if fence is not None:
-            match = FENCE.match(text, column)
-            if match and match.group(1).startswith(fence) and not match.group(2).strip(" "):
-                fence = None
-            continue
+        depth = 0
+        continued = None
+        while True:
+            level = levels[depth]
+            content = text.lstrip(" ")
+            if not content:
+                if level.empty_item:
+                    level.list_columns.pop()
+                    level.empty_item = False
+                paragraph = False
+                break
+            level.empty_item = False
+            indent = len(text) - len(content)
+            previous_columns = level.list_columns
+            dedented = indent < previous_columns[-1]
+            if dedented:
+                # A list fence ends with its item even when it has no closing marker.
+                level.list_columns = previous_columns[: bisect_right(previous_columns, indent)]
+                level.fence = None
+            column = level.list_columns[-1]
+            if level.fence is not None:
+                match = FENCE.match(text, column)
+                if match and match.group(1).startswith(level.fence) and not match.group(2).strip(" "):
+                    level.fence = None
+                break
 
-        while (
-            next_column := _list_content_column(text, column, interrupts_paragraph=paragraph and not dedented)
-        ) is not None:
-            column = next_column
-            list_columns.append(column)
-            paragraph = False
-            empty_item = not text[column:].strip(" ")
-        if not paragraph and text.startswith("    ", column):
-            continue  # indented code, including a literal fence marker
-        match = FENCE.match(text, column)
-        if match and (match.group(1).startswith("~") or "`" not in match.group(2)):
-            fence = match.group(1)
-            paragraph = False
+            while (
+                next_column := _list_content_column(
+                    text, column, interrupts_paragraph=paragraph and not dedented
+                )
+            ) is not None:
+                column = next_column
+                level.list_columns.append(column)
+                del levels[depth + 1 :]
+                paragraph = False
+                level.empty_item = not text[column:].strip(" ")
+            if not paragraph and text.startswith("    ", column):
+                break  # indented code, including a literal fence marker
+            match = FENCE.match(text, column)
+            if match and (match.group(1).startswith("~") or "`" not in match.group(2)):
+                level.fence = match.group(1)
+                paragraph = False
+                break
+
+            marker = ATX_OR_BLOCK_QUOTE.match(text, column)
+            if marker and marker.group(1):
+                # Inspect the quoted block to decide whether an unmarked line can continue it.
+                if dedented:
+                    del levels[depth + 1 :]
+                depth += 1
+                if depth == len(levels):
+                    levels.append(_QuoteLevel())
+                    paragraph = False
+                text = text[marker.end() :]
+                continue
+
+            # An underline must be in the same container as the preceding paragraph.
+            prose = not (
+                level.empty_item
+                or marker
+                or THEMATIC_BREAK.fullmatch(text, column)
+                or (
+                    paragraph
+                    and depth == len(levels) - 1
+                    and not dedented
+                    and SETEXT_UNDERLINE.fullmatch(text, column)
+                )
+            )
+            continued = paragraph and prose
+            if continued:
+                level.list_columns = previous_columns
+            paragraph = prose
+            break
+
+        if not continued:
+            del levels[depth + 1 :]
+        if not depth and continued is None:
             continue
-        # A Setext underline belongs to the preceding paragraph in the same
-        # container. Measure all block markers from that container's content column.
-        prose = not (
-            empty_item
-            or ATX_OR_BLOCK_QUOTE.match(text, column)
-            or THEMATIC_BREAK.fullmatch(text, column)
-            or (paragraph and not dedented and SETEXT_UNDERLINE.fullmatch(text, column))
-        )
-        if paragraph and prose:
-            # A continuation of a list paragraph can omit its indentation.
-            list_columns = previous_columns
-        else:
+        if depth or not continued:
             yield from _outside_indented_code_spans(block)
             block.clear()
-        paragraph = prose
         block.append((index, line))
     yield from _outside_indented_code_spans(block)
 
