@@ -18,9 +18,11 @@
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
+from itertools import product
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -200,6 +202,185 @@ class NestTest(unittest.TestCase):
         self.assertIn("### Tool READMEs\n\nUse the template.", nested)
         self.assertNotIn("Writing tools", after)
         self.assertIn("## Other", after)
+
+    def test_apply_preserves_fenced_code_at_each_heading_level(self) -> None:
+        for level in (2, 3, 4):
+            for fence in ("```", "~~~"):
+                with self.subTest(level=level, fence=fence), tempfile.TemporaryDirectory() as tmp:
+                    root = self.make_repo(tmp)
+                    heading = "#" * level
+                    block = f"{fence}text\n# Reference\n## Example\n\n  [sample](docs/x.md)  \n{fence}\n"
+                    agents = root / "AGENTS.md"
+                    agents.write_text(
+                        f"# Root\n\n## Reference\n\n{heading} Build\n\n{block}\n{heading}# Detail\n\n"
+                        "[root](#reference) [local](#detail) [guide](docs/x.md)\n\n## Next\n\nKeep this.\n",
+                        encoding="utf-8",
+                    )
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        code = nest.main(["apply", str(agents), "--section", "Build", "--dir", "tools"])
+                    self.assertEqual(code, 0)
+                    moved = (root / "tools/AGENTS.md").read_bytes()
+                    expected = f"## Build\n\n{block}\n### Detail\n".replace("\n", os.linesep)
+                    self.assertIn(expected.encode(), moved)
+                    links = moved.decode().rstrip().splitlines()[-1]
+                    self.assertEqual(
+                        links.replace(os.sep, "/"),
+                        "[root](../AGENTS.md#reference) [local](#detail) [guide](../docs/x.md)",
+                    )
+                    self.assertEqual(
+                        agents.read_text(encoding="utf-8"),
+                        "# Root\n\n## Reference\n\n## Next\n\nKeep this.\n",
+                    )
+
+    def test_apply_waits_for_a_matching_closing_fence(self) -> None:
+        block = (
+            "````markdown\n```\n## Shorter marker\n~~~\n## Other marker\n"
+            "```` with text\n````\u00a0\n## Still in the example\n[inside](docs/x.md)\n`````  \n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.make_repo(tmp)
+            agents = root / "AGENTS.md"
+            agents.write_text(f"# Root\n\n### Build\n\n{block}\n#### After\n\n## Next\n", encoding="utf-8")
+            nest.apply(agents, "Build", "tools", pointer=False, dry_run=False)
+            moved = (root / "tools/AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn(f"## Build\n\n{block}\n### After\n", moved)
+            self.assertEqual(agents.read_text(encoding="utf-8"), "# Root\n\n## Next\n")
+
+    def test_apply_distinguishes_indented_code_from_list_fences(self) -> None:
+        examples = {
+            "indented code": "    ```\n    [sample](docs/x.md)\n",
+            "indented backticks in a paragraph": "Paragraph\n    ```\n  [sample](docs/x.md)\n    ```\n",
+            "list marker on its own line": "-   \n    ```text\n  [sample](docs/x.md)\n    ```\n",
+            "list fence": "- Notes\n\n    ```text\n  [sample](docs/x.md)\n    ```\n",
+            "list paragraph continues without indentation": "- Notes\ncontinued here\n\n    ```\n  [sample](docs/x.md)\n    ```\n",
+            "list ends before the fence closes": "- Notes\n\n    ```text\n  [sample](docs/x.md)\n",
+            "nested list fence": "1. Notes\n   - Example\n\n       ~~~text\n     [sample](docs/x.md)\n       ~~~\n",
+        }
+        for name, example in examples.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = self.make_repo(tmp)
+                agents = root / "AGENTS.md"
+                nested = root / "tools/AGENTS.md"
+                nested.write_text("# Existing\n", encoding="utf-8")
+                agents.write_text(
+                    f"# Root\n\n### Build\n\n{example}\n#### Real\n\n## Next\n\nKeep this.\n",
+                    encoding="utf-8",
+                )
+                nest.apply(agents, "Build", "tools", pointer=False, dry_run=False)
+                self.assertEqual(
+                    nested.read_text(encoding="utf-8"), f"# Existing\n\n## Build\n\n{example}\n### Real\n\n"
+                )
+                self.assertEqual(agents.read_text(encoding="utf-8"), "# Root\n\n## Next\n\nKeep this.\n")
+
+    def test_indented_marker_after_prose_does_not_hide_a_relative_link(self) -> None:
+        for prefix in (
+            "Paragraph\n2. continuation\n\n",
+            "-   \n\n",
+            "Paragraph\n",
+            "Paragraph\n    ```\n\nMore prose\n",
+        ):
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as tmp:
+                root = self.make_repo(tmp)
+                agents = root / "AGENTS.md"
+                section = f"{prefix}    ```\n   [guide](docs/x.md)\n"
+                agents.write_text(f"# Root\n\n### Build\n\n{section}\n## Next\n", encoding="utf-8")
+                nest.apply(agents, "Build", "tools", pointer=False, dry_run=False)
+                moved = (root / "tools/AGENTS.md").read_text(encoding="utf-8")
+                self.assertIn("[guide](../docs/x.md)", moved.replace(os.sep, "/"))
+
+    def test_marker_indentation_keeps_links_in_paragraph_continuations(self) -> None:
+        root = Path(__file__).parent
+        paragraphs = (("Paragraph", 0), ("- Paragraph", 2), ("1. Paragraph", 3))
+        for (paragraph, column), indent, marker in product(
+            paragraphs, (3, 4, 5), ("#### literal", "> literal", "* * *", "plain text")
+        ):
+            with self.subTest(paragraph=paragraph, indent=indent, marker=marker):
+                pad = " " * (column + indent)
+                body = f"{paragraph}\n{pad}{marker}\n{pad}[guide](guide.md)\n"
+                moved = nest.rewrite_links(body, root, root / "sub", root / "AGENTS.md", set())
+                self.assertEqual(moved.replace(os.sep, "/"), body.replace("(guide.md)", "(../guide.md)"))
+
+    def test_indented_code_after_a_list_heading_keeps_links_literal(self) -> None:
+        root = Path(__file__).parent
+        items = (("- Title", 2), ("1. Title", 3), ("- Outer\n  - Title", 4))
+        for (item, column), indent, marker in product(
+            items, (0, 2), ("=", "===", "-", "--", "---", "####", "####   ", "#### Detail")
+        ):
+            with self.subTest(item=item, indent=indent, marker=marker):
+                heading_pad = " " * (column + indent)
+                code_pad = " " * (column + 4)
+                body = f"{item}\n{heading_pad}{marker}\n{code_pad}```text\n{code_pad}[guide](guide.md)\n{code_pad}```\n"
+                self.assertEqual(
+                    nest.rewrite_links(body, root, root / "sub", root / "AGENTS.md", set()), body
+                )
+
+    def test_indented_link_after_a_block_quote(self) -> None:
+        root = Path(__file__).parent
+        cases = (
+            ("> quote", "    ", True),
+            ("> quote", "\t", True),
+            ("> quote\n    continued", "    ", True),
+            ("> > quote", "    ", True),
+            ("- > quote", "      ", True),
+            ("> 1. item", "    ", True),
+            ("> ```\n> sample\n> ```\n> New paragraph", "    ", True),
+            ("> quote\n", "    ", False),
+            ("> quote\n>", "    ", False),
+            ("> # Heading", "    ", False),
+            ("> * * *", "    ", False),
+            ("> title\n> ===", "    ", False),
+            (">     code", "    ", False),
+            ("> ```\n> sample\n> ```", "    ", False),
+            ("> ```\n> sample", "    ", False),
+        )
+        for quote, indent, continues in cases:
+            with self.subTest(quote=quote, indent=indent):
+                links = "[x](a.md) [root](#reference) [local](#detail)"
+                body = f"{quote}\n{indent}{links}\n\n[y](a.md)\n"
+                moved = nest.rewrite_links(body, root, root / "sub", root / "AGENTS.md", {"detail"})
+                expected = (
+                    "[x](../a.md) [root](../AGENTS.md#reference) [local](#detail)" if continues else links
+                )
+                self.assertEqual(moved.replace(os.sep, "/"), f"{quote}\n{indent}{expected}\n\n[y](../a.md)\n")
+
+    def test_setext_underline_requires_a_paragraph_in_the_same_container(self) -> None:
+        root = Path(__file__).parent
+        for paragraph in ("- Title\n===", "Title\n    ===", "===", "Paragraph\n    ####"):
+            with self.subTest(paragraph=paragraph):
+                body = f"{paragraph}\n    [guide](guide.md)\n"
+                moved = nest.rewrite_links(body, root, root / "sub", root / "AGENTS.md", set())
+                self.assertEqual(moved.replace(os.sep, "/"), body.replace("(guide.md)", "(../guide.md)"))
+
+    def test_pointer_preview_and_apply_with_an_unclosed_fence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.make_repo(tmp)
+            agents = root / "AGENTS.md"
+            nested = root / "tools/AGENTS.md"
+            block = "```text\n## Example\n[inside](docs/x.md)\n"
+            agents.write_text(f"# Root\n\n### Build\n\n{block}", encoding="utf-8")
+            nested.write_text("# Existing\n", encoding="utf-8")
+            before = agents.read_bytes(), nested.read_bytes()
+            args = ["apply", str(agents), "--section", "Build", "--dir", "tools", "--pointer"]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(nest.main([*args, "--dry-run"]), 0)
+            self.assertTrue(json.loads(out.getvalue())["root_keeps_pointer"])
+            self.assertEqual((agents.read_bytes(), nested.read_bytes()), before)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(nest.main(args), 0)
+            target = nested.relative_to(root)
+            self.assertEqual(
+                agents.read_text(encoding="utf-8"),
+                f"# Root\n\n### Build\n\nWhen working under `tools/`, read [`{target}`]({target}#build).\n\n",
+            )
+            self.assertEqual(nested.read_text(encoding="utf-8"), f"# Existing\n\n## Build\n\n{block}")
+
+    def test_suggest_ignores_section_headings_in_an_example(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.make_repo(tmp)
+            agents = root / "AGENTS.md"
+            paths = "Use `tools/foo/` and `tools/foo/pyproject.toml`.\n"
+            agents.write_text(f"## Build\n\n{paths}\n````md\n```\n## Sample\n{paths}````\n", encoding="utf-8")
+            self.assertEqual([item["heading"] for item in nest.suggest(agents, min_refs=2)], ["Build"])
 
     def test_link_through_a_symlink_keeps_its_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -50,10 +50,17 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass
+from bisect import bisect_right
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 
-FENCE = re.compile(r"^\s*(```|~~~)")
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+INDENTED_BACKTICKS = re.compile(r"[ \t]+(`{3,})[ \t\r\n]*")
+LIST_ITEM = re.compile(r" {0,3}([-+*]|[0-9]{1,9}[.)])( +|$)")
+THEMATIC_BREAK = re.compile(r" {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$")
+ATX_OR_BLOCK_QUOTE = re.compile(r" {0,3}(?:#{1,6}(?= |$)|(>) ?)")
+SETEXT_UNDERLINE = re.compile(r" {0,3}(?:=+|-+) *")
 HEADING = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 INLINE_CODE = re.compile(r"`([^`\s]+)`")
 LINK = re.compile(r"(\]\()([^)\s]+)(\))")
@@ -78,14 +85,146 @@ class Section:
         return lines[self.start : self.end]
 
 
+def _list_content_column(text: str, column: int, *, interrupts_paragraph: bool) -> int | None:
+    item = LIST_ITEM.match(text, column)
+    if not item or THEMATIC_BREAK.fullmatch(text, column):
+        return None
+    marker, spaces = item.groups()
+    empty = item.end() == len(text)
+    if interrupts_paragraph and (empty or (marker[0].isdigit() and int(marker[:-1]) != 1)):
+        return None
+    # One to four spaces count as padding. For an empty item or a wider gap,
+    # only the first space belongs to the marker.
+    padding = len(spaces) if not empty and len(spaces) <= 4 else 1
+    return item.start(2) + padding
+
+
+def _outside_indented_code_spans(block: list[tuple[int, str]]) -> Iterator[tuple[int, str]]:
+    """Skip multiline code spans bounded by indented lines of matching backticks.
+
+    Pair the delimiters within this paragraph so text after an unmatched run
+    stays eligible for link rewriting.
+    """
+    following: dict[str, int] = {}
+    closes: dict[int, int] = {}
+    for offset in reversed(range(len(block))):
+        if match := INDENTED_BACKTICKS.fullmatch(block[offset][1]):
+            run = match.group(1)
+            if run in following:
+                closes[offset] = following[run]
+            following[run] = offset
+    end = -1
+    for offset, entry in enumerate(block):
+        if offset > end:
+            if offset in closes:
+                end = closes[offset]
+            else:
+                yield entry
+
+
+@dataclass
+class _QuoteLevel:
+    list_columns: list[int] = field(default_factory=lambda: [0])
+    fence: str | None = None
+    empty_item: bool = False
+
+
+def outside_fences(lines: list[str]) -> Iterator[tuple[int, str]]:
+    """Yield editable source lines, retaining paragraph state across omitted container markers."""
+    levels = [_QuoteLevel()]
+    block: list[tuple[int, str]] = []
+    paragraph = False
+    for index, line in enumerate(lines):
+        text = line.rstrip("\r\n").expandtabs(4)
+        depth = 0
+        continued = None
+        while True:
+            level = levels[depth]
+            content = text.lstrip(" ")
+            if not content:
+                if level.empty_item:
+                    level.list_columns.pop()
+                    level.empty_item = False
+                paragraph = False
+                break
+            level.empty_item = False
+            indent = len(text) - len(content)
+            previous_columns = level.list_columns
+            dedented = indent < previous_columns[-1]
+            if dedented:
+                # A list fence ends with its item even when it has no closing marker.
+                level.list_columns = previous_columns[: bisect_right(previous_columns, indent)]
+                level.fence = None
+            column = level.list_columns[-1]
+            if level.fence is not None:
+                match = FENCE.match(text, column)
+                if match and match.group(1).startswith(level.fence) and not match.group(2).strip(" "):
+                    level.fence = None
+                break
+
+            while (
+                next_column := _list_content_column(
+                    text, column, interrupts_paragraph=paragraph and not dedented
+                )
+            ) is not None:
+                column = next_column
+                level.list_columns.append(column)
+                del levels[depth + 1 :]
+                paragraph = False
+                level.empty_item = not text[column:].strip(" ")
+            if not paragraph and text.startswith("    ", column):
+                break  # indented code, including a literal fence marker
+            match = FENCE.match(text, column)
+            if match and (match.group(1).startswith("~") or "`" not in match.group(2)):
+                level.fence = match.group(1)
+                paragraph = False
+                break
+
+            marker = ATX_OR_BLOCK_QUOTE.match(text, column)
+            if marker and marker.group(1):
+                # Inspect the quoted block to decide whether an unmarked line can continue it.
+                if dedented:
+                    del levels[depth + 1 :]
+                depth += 1
+                if depth == len(levels):
+                    levels.append(_QuoteLevel())
+                    paragraph = False
+                text = text[marker.end() :]
+                continue
+
+            # An underline must be in the same container as the preceding paragraph.
+            prose = not (
+                level.empty_item
+                or marker
+                or THEMATIC_BREAK.fullmatch(text, column)
+                or (
+                    paragraph
+                    and depth == len(levels) - 1
+                    and not dedented
+                    and SETEXT_UNDERLINE.fullmatch(text, column)
+                )
+            )
+            continued = paragraph and prose
+            if continued:
+                level.list_columns = previous_columns
+            paragraph = prose
+            break
+
+        if not continued:
+            del levels[depth + 1 :]
+        if not depth and continued is None:
+            continue
+        if depth or not continued:
+            yield from _outside_indented_code_spans(block)
+            block.clear()
+        block.append((index, line))
+    yield from _outside_indented_code_spans(block)
+
+
 def sections(lines: list[str]) -> list[Section]:
     found: list[Section] = []
-    in_fence = False
-    for index, line in enumerate(lines):
-        if FENCE.match(line):
-            in_fence = not in_fence
-            continue
-        heading = None if in_fence else HEADING.match(line)
+    for index, line in outside_fences(lines):
+        heading = HEADING.match(line)
         if heading and len(heading.group(1)) >= 2:
             found.append(Section(heading.group(2), len(heading.group(1)), index, len(lines)))
     for i, section in enumerate(found):
@@ -169,13 +308,10 @@ def rewrite_links(text: str, old_base: Path, new_base: Path, root_file: Path, lo
             return match.group(0)
         return f"{match.group(1)}{new}{match.group(3)}"
 
-    out = []
-    in_fence = False
-    for line in text.splitlines(keepends=True):
-        if FENCE.match(line):
-            in_fence = not in_fence
-        out.append(line if in_fence else LINK.sub(fix, line))
-    return "".join(out)
+    lines = text.splitlines(keepends=True)
+    for index, line in outside_fences(lines):
+        lines[index] = LINK.sub(fix, line)
+    return "".join(lines)
 
 
 def inbound_links(file: Path, anchor: str) -> list[str]:
@@ -230,7 +366,7 @@ def apply(file: Path, heading: str, directory: str, pointer: bool, dry_run: bool
     moved = section.lines(lines)
     shift = section.level - 2
     local = set()
-    for i, line in enumerate(moved):
+    for i, line in outside_fences(moved):
         match = HEADING.match(line)
         if match:
             local.add(slug(match.group(2)))
@@ -300,7 +436,14 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("suggest", help="list subtree-only sections (read-only)")
     s.add_argument("file", type=Path)
     s.add_argument("--min-refs", type=int, default=2, help="path references a section needs (default 2)")
-    a = sub.add_parser("apply", help="move one section into <dir>/AGENTS.md")
+    a = sub.add_parser(
+        "apply",
+        help="move one section into <dir>/AGENTS.md",
+        description=(
+            "Move a named level 2 to 6 heading with its first # in column one and the section below it. "
+            "The move tracks fenced and indented code in top-level text and list items."
+        ),
+    )
     a.add_argument("file", type=Path)
     a.add_argument("--section", required=True, help="the heading text, without the #s")
     a.add_argument("--dir", required=True, help="the subdirectory, relative to the file")
