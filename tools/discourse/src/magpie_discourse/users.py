@@ -21,6 +21,7 @@
 import unicodedata
 from datetime import datetime
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import quote
 
 from magpie_discourse.client import DiscourseConfig, DiscourseError, get_json
@@ -43,7 +44,7 @@ def _profile(config: DiscourseConfig, handle: str) -> dict[str, Any]:
     ):
         raise DiscourseError("Expected a Discourse username with an optional leading @")
 
-    user = get_json(config, f"/u/{quote(username, safe='')}.json").get("user")
+    user = get_json(config, f"/u/{quote(username, safe='')}.json", {"skip_track_visit": "true"}).get("user")
     if not isinstance(user, dict):
         raise DiscourseError("Discourse returned an invalid user profile")
     for flag in ("profile_hidden", "inactive"):
@@ -71,20 +72,23 @@ def _profile(config: DiscourseConfig, handle: str) -> dict[str, Any]:
 
 
 def _validate_action(row: Any, user_id: int) -> datetime:
-    """Check the account, actor and post author before attributing an action."""
+    """Validate the action and its stream before filtering by current author."""
     if (
         not isinstance(row, dict)
         or type(row.get("action_type")) is not int
         or row["action_type"] not in (_NEW_TOPIC, _REPLY)
         or any(type(row.get(key)) is not int or row[key] < 1 for key in ("topic_id", "post_number"))
-        or (row["action_type"] == _NEW_TOPIC) != (row["post_number"] == 1)
+        # Splitting a topic can move a reply to post number one.
+        or (row["action_type"] == _NEW_TOPIC and row["post_number"] != 1)
         or not isinstance(row.get("title"), str)
         or not isinstance(row.get("excerpt"), str | None)
     ):
         raise DiscourseError("Discourse returned an invalid user action")
     for field in ("target_user_id", "acting_user_id", "user_id"):
-        if type(row.get(field)) is not int or row[field] != user_id:
-            raise DiscourseError(f"Discourse user action has an invalid or mismatched {field}")
+        if type(row.get(field)) is not int:
+            raise DiscourseError(f"Discourse user action has an invalid {field}")
+    if row["target_user_id"] != user_id:
+        raise DiscourseError("Discourse returned activity for a different user")
     # A topic action can lack a joined post, so post_type and hidden can be null.
     post_type = row.get("post_type")
     if (row["action_type"] == _REPLY or post_type is not None) and (
@@ -106,34 +110,42 @@ def fetch_user(
     profile = _profile(config, handle)
     page_size = min(limit + 1, _MAX_PAGE_SIZE)
     offset = 0
-    seen_pages: set[tuple[tuple[int, int], ...]] = set()
+    seen: set[tuple[int, int]] = set()
+    stalled_pages = 0
     posts: dict[tuple[int, int], dict[str, Any]] = {}
     while True:
-        payload = get_json(
-            config,
-            "/user_actions.json",
-            {
-                "username": profile["handle"][1:],
-                "filter": f"{_NEW_TOPIC},{_REPLY}",
-                "offset": offset,
-                "limit": page_size,
-            },
-        )
+        params = {
+            "username": profile["handle"][1:],
+            "filter": f"{_NEW_TOPIC},{_REPLY}",
+            "offset": offset,
+            "limit": page_size,
+        }
+        try:
+            payload = get_json(config, "/user_actions.json", params)
+        except DiscourseError as exc:
+            if isinstance(exc.__cause__, HTTPError) and exc.__cause__.code == 404:
+                raise DiscourseError(
+                    f"{exc}. User activity may be hidden or unavailable to this viewer."
+                ) from exc
+            raise
         rows = payload.get("user_actions")
         if not isinstance(rows, list):
             raise DiscourseError("Discourse returned an invalid user_actions collection")
-        page = []
+        seen_before = len(seen)
         past_cutoff = False
         for row in rows:
             # Validate the entire page, including rows beyond the output limit.
             date = _validate_action(row, profile["user_id"])
             # NEW_TOPIC often has no post_id. The native post URL identifies either kind.
             key = row["topic_id"], row["post_number"]
-            page.append(key)
+            seen.add(key)
             if cutoff is not None and date < cutoff:
                 past_cutoff = True
                 continue
-            if key in posts or row.get("deleted") or row.get("hidden"):
+            # A transfer can leave the original actor. A merge can change the topic author.
+            if row["user_id"] != profile["user_id"] or key in posts:
+                continue
+            if row.get("deleted") or row.get("hidden"):
                 continue
             if row.get("post_type") not in (None, _REGULAR_POST):
                 continue
@@ -148,13 +160,14 @@ def fetch_user(
                 "excerpt": row.get("excerpt"),
                 "url": f"{config.base_url}/t/{topic_id}/{number}",
             }
-        fingerprint = tuple(page)
-        if fingerprint in seen_pages:
-            raise DiscourseError("Cannot continue Discourse user activity: repeated page")
-        seen_pages.add(fingerprint)
         if len(posts) > limit or len(rows) < page_size or past_cutoff:
             break
+        # Allow one full page of overlap in a moving stream. Filtered rows still advance it.
+        stalled_pages = stalled_pages + 1 if len(seen) == seen_before else 0
+        if stalled_pages == 2:
+            raise DiscourseError("Cannot continue Discourse user activity: two full pages with no new posts")
         offset += len(rows)
+        page_size = _MAX_PAGE_SIZE
 
     return {
         **profile,

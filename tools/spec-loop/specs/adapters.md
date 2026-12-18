@@ -386,9 +386,14 @@ by swapping the adapter, not the skill.
   If page 10 signals more results,
   `server_limit_reached` is true regardless of the topic limit.
   `user <handle> [--since <ISO-8601>] [--limit N]` reads a profile and recent topics and regular replies by that account.
-  Activity owner, actor and author IDs must match the profile ID.
-  It excludes posts marked hidden or deleted and applies the inclusive cutoff to activity `created_at`.
+  Profile reads request `skip_track_visit=true` and fail on explicit hidden or inactive markers.
+  The activity stream must belong to the profile, and only posts currently attributed to that account qualify.
+  The original actor can differ after a transfer, and a moved reply can occupy post number 1.
+  It excludes posts marked hidden or deleted, but a hidden opening post can lack a marker for an authorised viewer.
+  The inclusive cutoff applies to activity `created_at`.
   Offsets advance by raw rows while the positive limit (default 30) counts distinct topic ID and post number pairs.
+  The first page requests up to `limit + 1` rows capped at 100, then 100 per page.
+  If the read still needs more data, two consecutive full pages without new raw post keys fail the command.
   Only an additional eligible post proves truncation.
   An unavailable profile, inconsistent page or failed read produces no partial output.
   Only GET requests are permitted.

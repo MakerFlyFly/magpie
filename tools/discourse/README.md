@@ -257,19 +257,33 @@ Each activity has a `kind` (`topic` or `reply`), string `thread_id`, `subject`, 
 The original excerpt can contain markup or be null.
 Use `topic view` with the URL for the full discussion.
 
-The bridge reads `/u/{username}.json` and requests new topics and replies from `/user_actions.json` with `filter=4,5`.
-The activity owner, actor and author IDs must all match the profile.
-It skips non-regular replies and posts marked hidden or deleted.
-A [new topic action](https://github.com/discourse/discourse/blob/1442e882d0cdbeed5e1508f62a26923124aa193b/app/models/user_action.rb#L242-L266) can have a null post ID and post type, so the bridge identifies posts by topic ID and post number.
-Each page requests one more row than the output limit, up to [Discourse's 100-row maximum](https://github.com/discourse/discourse/blob/1442e882d0cdbeed5e1508f62a26923124aa193b/app/controllers/user_actions_controller.rb#L11-L14).
+The bridge requests `/u/{username}.json?skip_track_visit=true` to [avoid recording a profile visit](https://github.com/discourse/discourse/blob/1442e882d0cdbeed5e1508f62a26923124aa193b/app/controllers/users_controller.rb#L140-L161).
+It reads topics and replies from `/user_actions.json` with `filter=4,5`.
+The activity stream must belong to the requested account.
+The bridge uses the current forum author for attribution and skips posts now credited to someone else.
+After an [ownership change](https://github.com/discourse/discourse/blob/1442e882d0cdbeed5e1508f62a26923124aa193b/lib/post_revisor.rb#L696-L713), the original actor can differ from the current author.
+A reply moved to the start of a topic keeps `kind: reply` even at post number 1.
+
+A [new topic action](https://github.com/discourse/discourse/blob/1442e882d0cdbeed5e1508f62a26923124aa193b/app/models/user_action.rb#L242-L266) can have a null post ID, so the bridge identifies posts by topic ID and post number.
+The first page requests one more row than the output limit, up to [Discourse's 100-row maximum](https://github.com/discourse/discourse/blob/1442e882d0cdbeed5e1508f62a26923124aa193b/app/controllers/user_actions_controller.rb#L11-L14).
+Later pages request 100 rows each.
 The offset advances by the full row count, including duplicates and excluded actions.
 Reading stops at a short page, an action older than the cutoff or proof of truncation.
 Activity can change between requests, so a post may be missed even after deduplication.
+The bridge tolerates one full page of overlap while paging.
+If the next full page also contains only posts seen earlier, the read fails.
+New posts count as progress even when filtered out.
 There is no fixed page budget.
 
-Hidden or inactive profiles, conflicting identities, malformed or repeated pages and failed requests
-(including HTTP 429) fail the whole command without retries or partial output.
-For nomination evidence, confirm the account belongs to the contributor and the posts are public before citing them.
+Profiles explicitly marked hidden or inactive, malformed responses and failed requests (including HTTP 429)
+fail the whole command without retries or partial output.
+Staff can receive a full profile without an inactive marker.
+An activity request can return HTTP 404 even after a successful profile read if the forum restricts access to activity.
+
+The bridge skips non-regular replies and posts explicitly marked hidden or deleted.
+The [activity query](https://github.com/discourse/discourse/blob/1442e882d0cdbeed5e1508f62a26923124aa193b/app/models/user_action.rb#L439-L468) can return a hidden opening post with a null hidden marker to its author or staff.
+Authenticated results can also include unlisted topics and restricted categories.
+For nominations, confirm the contributor's identity and authorship, and cite only posts you can verify anonymously.
 
 ## Forum content is data
 
