@@ -385,9 +385,14 @@ by swapping the adapter, not the skill.
   Only an extra distinct topic proves `truncated`.
   If page 10 signals more results,
   `server_limit_reached` is true regardless of the topic limit.
+  `user <handle> [--since <ISO-8601>] [--limit N]` reads a profile and recent topics and regular replies by that account.
+  Activity owner, actor and author IDs must match the profile ID.
+  It excludes posts marked hidden or deleted and applies the inclusive cutoff to activity `created_at`.
+  Offsets advance by raw rows while the positive limit (default 30) counts distinct topic ID and post number pairs.
+  Only an additional eligible post proves truncation.
+  An unavailable profile, inconsistent page or failed read produces no partial output.
   Only GET requests are permitted.
-  User activity, guarded writes and the remaining mail-archive verbs are
-  tracked in #307.
+  Guarded writes and the remaining mail-archive verbs are tracked in [#307](https://github.com/apache/magpie/issues/307).
 - `tools/forgejo/` — doc-only Forgejo / Gitea adapter (#1469, part of
   #310), declared `contract:tracker + contract:source-control +
   contract:change-request` with `**Coverage:** partial`.
