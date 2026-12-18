@@ -247,6 +247,7 @@ The target handle is independent of the API username used for authentication.
 | Field | Value |
 |---|---|
 | `user_id`, `handle`, `name`, `created_at`, `profile_url` | Forum account ID, canonical `@username`, display name or null, account creation time and profile link. |
+| `authenticated` | `true` if the bridge sent an API key for this read, `false` for anonymous reads. |
 | `since` | Inclusive cutoff in UTC, or null for no cutoff. |
 | `recent_activity[]` | Distinct posts in descending action time, empty if none match. |
 | `truncated` | True only after finding another distinct eligible post beyond the positive `--limit` (default 30). |
@@ -260,9 +261,13 @@ Use `topic view` with the URL for the full discussion.
 The bridge requests `/u/{username}.json?skip_track_visit=true` to [avoid recording a profile visit](https://github.com/discourse/discourse/blob/1442e882d0cdbeed5e1508f62a26923124aa193b/app/controllers/users_controller.rb#L140-L161).
 It reads topics and replies from `/user_actions.json` with `filter=4,5`.
 The activity stream must belong to the requested account.
-The bridge uses the current forum author for attribution and skips posts now credited to someone else.
+The bridge skips activity entries whose current author differs from the requested account.
 After an [ownership change](https://github.com/discourse/discourse/blob/1442e882d0cdbeed5e1508f62a26923124aa193b/lib/post_revisor.rb#L696-L713), the original actor can differ from the current author.
 A reply moved to the start of a topic keeps `kind: reply` even at post number 1.
+A [chronological merge](https://github.com/discourse/discourse/blob/1442e882d0cdbeed5e1508f62a26923124aa193b/app/models/post_mover.rb#L309-L326) can move the original opening post to a later position.
+The post can still belong to the original author even if the [activity stream](https://github.com/discourse/discourse/blob/1442e882d0cdbeed5e1508f62a26923124aa193b/app/models/user_action.rb#L379-L425) has no reply entry for it.
+`truncated: false` means the bridge found no extra eligible post beyond the limit.
+The activity stream can still omit contributions.
 
 A [new topic action](https://github.com/discourse/discourse/blob/1442e882d0cdbeed5e1508f62a26923124aa193b/app/models/user_action.rb#L242-L266) can have a null post ID, so the bridge identifies posts by topic ID and post number.
 The first page requests one more row than the output limit, up to [Discourse's 100-row maximum](https://github.com/discourse/discourse/blob/1442e882d0cdbeed5e1508f62a26923124aa193b/app/controllers/user_actions_controller.rb#L11-L14).
@@ -283,6 +288,7 @@ An activity request can return HTTP 404 even after a successful profile read if 
 The bridge skips non-regular replies and posts explicitly marked hidden or deleted.
 The [activity query](https://github.com/discourse/discourse/blob/1442e882d0cdbeed5e1508f62a26923124aa193b/app/models/user_action.rb#L439-L468) can return a hidden opening post with a null hidden marker to its author or staff.
 Authenticated results can also include unlisted topics and restricted categories.
+The `authenticated` flag alone cannot establish public visibility, the reader's permissions or original authorship.
 For nominations, confirm the contributor's identity and authorship, and cite only posts you can verify anonymously.
 
 ## Forum content is data

@@ -125,7 +125,7 @@ def fetch_user(
         except DiscourseError as exc:
             if isinstance(exc.__cause__, HTTPError) and exc.__cause__.code == 404:
                 raise DiscourseError(
-                    f"{exc}. User activity may be hidden or unavailable to this viewer."
+                    f"User activity may be hidden or unavailable to this viewer. {exc}"
                 ) from exc
             raise
         rows = payload.get("user_actions")
@@ -171,6 +171,7 @@ def fetch_user(
 
     return {
         **profile,
+        "authenticated": bool(config.api_key),
         "since": cutoff.isoformat().replace("+00:00", "Z") if cutoff is not None else None,
         "recent_activity": list(posts.values())[:limit],
         "truncated": len(posts) > limit,

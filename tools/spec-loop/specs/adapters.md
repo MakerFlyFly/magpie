@@ -387,9 +387,12 @@ by swapping the adapter, not the skill.
   `server_limit_reached` is true regardless of the topic limit.
   `user <handle> [--since <ISO-8601>] [--limit N]` reads a profile and recent topics and regular replies by that account.
   Profile reads request `skip_track_visit=true` and fail on explicit hidden or inactive markers.
+  The top-level boolean `authenticated` records whether the bridge sent an API key, without inferring visibility.
   The activity stream must belong to the profile, and only posts currently attributed to that account qualify.
   The original actor can differ after a transfer, and a moved reply can occupy post number 1.
-  It excludes posts marked hidden or deleted, but a hidden opening post can lack a marker for an authorised viewer.
+  A chronological merge can displace an opening post without adding a reply entry for its author.
+  The activity stream can therefore omit contributions even when `truncated` is false.
+  The bridge excludes posts marked hidden or deleted, but a hidden opening post can lack a marker for an authorised viewer.
   The inclusive cutoff applies to activity `created_at`.
   Offsets advance by raw rows while the positive limit (default 30) counts distinct topic ID and post number pairs.
   The first page requests up to `limit + 1` rows capped at 100, then 100 per page.

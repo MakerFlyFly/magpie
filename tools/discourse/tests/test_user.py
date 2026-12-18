@@ -120,6 +120,7 @@ def test_profile_and_distinct_posts_use_the_forum_identity_and_subpath(
         "name": "Alice 👋",
         "created_at": user["created_at"],
         "profile_url": f"{BASE}/u/Alice",
+        "authenticated": False,
         "since": None,
         "recent_activity": [reply, first, {**first, "thread_id": "23", "url": f"{BASE}/t/23/1"}],
         "truncated": False,
@@ -146,8 +147,19 @@ def test_unicode_handle_is_separate_from_the_api_username(
     assert result["profile_url"] == f"{BASE}/u/%E7%94%B2.%E4%B9%99"
     assert result["handle"] == "@甲.乙"
     assert result["name"] is None
+    assert result["authenticated"] is True
+    assert "test-key" not in out and "reader" not in out
     assert result["recent_activity"] == []
     assert result["truncated"] is False
+
+
+def test_api_username_alone_is_anonymous(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    requests = serve(monkeypatch, PROFILE, page())
+    monkeypatch.setenv("DISCOURSE_API_USERNAME", "reader")
+    code, out, err = run(capsys, "alice")
+    assert (code, err) == (0, "")
+    assert all(not r.has_header("Api-key") and not r.has_header("Api-username") for r in requests)
+    assert json.loads(out)["authenticated"] is False
 
 
 def test_authenticated_read_only_filters_explicit_visibility_markers(
@@ -159,7 +171,9 @@ def test_authenticated_read_only_filters_explicit_visibility_markers(
     monkeypatch.setenv("DISCOURSE_API_USERNAME", "reader")
     code, out, err = run(capsys, "alice")
     assert (code, err) == (0, "")
-    assert [item["thread_id"] for item in json.loads(out)["recent_activity"]] == ["3"]
+    result = json.loads(out)
+    assert result["authenticated"] is True
+    assert [item["thread_id"] for item in result["recent_activity"]] == ["3"]
 
 
 def test_split_reply_keeps_its_kind_at_post_one(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
@@ -180,6 +194,17 @@ def test_reassigned_posts_follow_the_current_author(monkeypatch: pytest.MonkeyPa
     assert (code, err) == (0, "")
     result = json.loads(out)
     assert [(p["from"], p["url"]) for p in result["recent_activity"]] == [("@Alice", f"{BASE}/t/42/3")]
+    assert result["truncated"] is False
+
+
+def test_merge_without_a_replacement_action_does_not_imply_truncation(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    requests = serve(monkeypatch, PROFILE, page(action(42, user_id=99)))
+    code, out, err = run(capsys, "alice")
+    assert (code, err, len(requests)) == (0, "", 2)
+    result = json.loads(out)
+    assert result["recent_activity"] == []
     assert result["truncated"] is False
 
 
@@ -409,6 +434,24 @@ def test_bad_activity_response(monkeypatch: pytest.MonkeyPatch, capsys: Any, err
     serve(monkeypatch, PROFILE, error)
     code, out, err = run(capsys, "alice")
     assert code == 1 and out == "" and "magpie-discourse error:" in err
+
+
+@pytest.mark.parametrize(
+    "message", ["The requested URL or resource could not be found.", "Hidden!", "不可用。", None]
+)
+def test_activity_404_preserves_forum_punctuation(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any, message: str | None
+) -> None:
+    body = json.dumps({"errors": [message]}).encode() if message else b""
+    failure = urllib.error.HTTPError(BASE, 404, "error", Message(), io.BytesIO(body))
+    serve(monkeypatch, PROFILE, failure)
+    code, out, err = run(capsys, "alice")
+    assert (code, out) == (1, "")
+    detail = f": {message}" if message else ""
+    assert err == (
+        "magpie-discourse error: User activity may be hidden or unavailable to this viewer. "
+        f"Discourse request failed with HTTP 404{detail}\n"
+    )
 
 
 @pytest.mark.parametrize("status", [403, 404, 429])
