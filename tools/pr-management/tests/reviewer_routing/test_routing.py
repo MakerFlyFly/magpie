@@ -273,10 +273,17 @@ def test_codeowners_skip_nested_files_under_a_wildcard_and_email_owners() -> Non
 
 
 @pytest.mark.parametrize(
-    ("labels", "area"), [(["area/kubelet"], []), ([], ["AREA/Kubelet"])], ids=["label", "inferred"]
+    ("declared", "labels", "area"),
+    [
+        pytest.param("area/kubelet", ["area/kubelet"], [], id="label"),
+        pytest.param("area/kubelet", [], ["AREA/Kubelet"], id="inferred"),
+        pytest.param("src/core/", [], ["SRC/CORE/"], id="inferred-path-prefix"),
+    ],
 )
-def test_propose_matches_slash_areas_on_issues(tmp_path: Path, labels: list[str], area: list[str]) -> None:
-    cfg = _cfg(tmp_path, [("alice", ["docs"], 5), ("bob", ["area/kubelet"], 5)])
+def test_propose_matches_slash_areas_on_issues(
+    tmp_path: Path, declared: str, labels: list[str], area: list[str]
+) -> None:
+    cfg = _cfg(tmp_path, [("alice", ["docs"], 5), ("bob", [declared], 5)])
     (tmp_path / "routing-issue-17.json").write_text(
         json.dumps({"title": "t", "labels": [{"name": label} for label in labels]})
     )
@@ -286,7 +293,8 @@ def test_propose_matches_slash_areas_on_issues(tmp_path: Path, labels: list[str]
         tmp_path, cfg, target="issue:17", saved_dir=tmp_path, area=area, no_codeowners=True, injection=None
     )
     r = cli.propose(args)
-    assert r["touched_areas"] == ["area/kubelet"]
+    assert r["touched_areas"] == [declared]
+    assert r["primary"]["areas_matched"] == [declared]
     assert r["roster_size"]["eligible"] == 1
     assert r["primary"]["handle"] == "bob" and r["primary"]["score"] == 3
     assert r["backup"] is None
